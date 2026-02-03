@@ -154,6 +154,7 @@
                                     <th>Amount</th>
                                     <th>Date</th>
                                     <th>Description</th>
+                                    <th>Status</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -163,6 +164,17 @@
                                         <td>₹<%= e.Amount.toLocaleString() %></td>
                                         <td><%= new Date(e.ExpenseDate).toLocaleDateString() %></td>
                                         <td><%= e.Description || '-' %></td>
+                                        <td>
+                                            <% if (typeof e.Status !== 'undefined' && e.Status === 'Pending') { %>
+                                                <span class="badge bg-warning">Pending Approval</span>
+                                            <% } else if (typeof e.Status !== 'undefined' && e.Status === 'Approved') { %>
+                                                <span class="badge bg-success">Approved</span>
+                                            <% } else if (typeof e.Status !== 'undefined' && e.Status === 'Rejected') { %>
+                                                <span class="badge bg-danger">Rejected</span>
+                                            <% } else { %>
+                                                <span class="badge bg-secondary">-</span>
+                                            <% } %>
+                                        </td>
                                     </tr>
                                 <% }) %>
                             </tbody>

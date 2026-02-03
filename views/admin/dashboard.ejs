@@ -175,7 +175,12 @@
                 <div class="menu-card">
                     <h5>💰 Expenditures</h5>
                     <p class="text-muted small">Review & approve expenses</p>
-                    <a href="/admin/expenditures" class="btn btn-warning btn-sm">View Expenditures</a>
+                    <a href="/admin/expenditures" class="btn btn-warning btn-sm">
+                        View Expenditures
+                        <% if (typeof pendingExpenditures !== 'undefined' && pendingExpenditures > 0) { %>
+                            <span class="badge bg-danger"><%= pendingExpenditures %> Pending</span>
+                        <% } %>
+                    </a>
                 </div>
             </div>
             <div class="col-md-3 mb-3">

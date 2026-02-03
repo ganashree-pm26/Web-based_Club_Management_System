@@ -200,7 +200,7 @@ router.get("/events/:eventId/members", isCoordinator, (req, res) => {
 // View Budget for an event
 router.get("/events/:eventId/budget", isCoordinator, (req, res) => {
   const eventId = req.params.eventId;
-  
+
   checkEventAccess(req, eventId, (hasAccess) => {
     if (!hasAccess) return res.status(403).send("Access denied");
     
@@ -215,17 +215,35 @@ router.get("/events/:eventId/budget", isCoordinator, (req, res) => {
     `;
     db.query(sql, [eventId], (err, budgets) => {
       if (err) return res.status(500).send("DB error");
-      db.query("SELECT * FROM expenditure WHERE EventID = ? ORDER BY ExpenseDate DESC", [eventId], (err2, expenditures) => {
-        if (err2) return res.status(500).send("DB error");
-        db.query("SELECT EventID, EventName FROM event WHERE EventID = ?", [eventId], (err3, eventRows) => {
-          if (err3) return res.status(500).send("DB error");
-          res.render("coordinator/budget", { 
-            budgets, 
-            expenditures,
-            event: eventRows[0],
-            user: req.session.user 
+      // Query expenditures with Status column, fallback to default if column doesn't exist
+      db.query("SELECT *, COALESCE(Status, 'Pending') as Status FROM expenditure WHERE EventID = ? ORDER BY ExpenseDate DESC", [eventId], (err2, expenditures) => {
+        // If there's an error (likely due to missing Status column), try without it
+        if (err2) {
+          // Fallback query without Status column
+          db.query("SELECT *, 'Pending' as Status FROM expenditure WHERE EventID = ? ORDER BY ExpenseDate DESC", [eventId], (err3, fallbackExpenditures) => {
+            if (err3) return res.status(500).send("DB error");
+            db.query("SELECT EventID, EventName FROM event WHERE EventID = ?", [eventId], (err4, eventRows) => {
+              if (err4) return res.status(500).send("DB error");
+              res.render("coordinator/budget", { 
+                budgets, 
+                expenditures: fallbackExpenditures,
+                event: eventRows[0],
+                user: req.session.user 
+              });
+            });
           });
-        });
+        } else {
+          // Success with Status column
+          db.query("SELECT EventID, EventName FROM event WHERE EventID = ?", [eventId], (err3, eventRows) => {
+            if (err3) return res.status(500).send("DB error");
+            res.render("coordinator/budget", { 
+              budgets, 
+              expenditures,
+              event: eventRows[0],
+              user: req.session.user 
+            });
+          });
+        }
       });
     });
   });
@@ -253,13 +271,31 @@ router.post("/events/:eventId/expenditure/create", isCoordinator, (req, res) => 
         return res.status(400).send("Invalid category for this event");
       }
       
-      // Insert the expenditure
-      const insertSql = `INSERT INTO expenditure (EventID, Category, Amount, ExpenseDate, Description) 
-                       VALUES (?, ?, ?, ?, ?)`;
+      // First check if Status column exists
+      const checkColumnSql = `SELECT COLUMN_NAME 
+                             FROM INFORMATION_SCHEMA.COLUMNS 
+                             WHERE TABLE_NAME = 'expenditure' AND COLUMN_NAME = 'Status'`;
       
-      db.query(insertSql, [eventId, category, amount, date, description || ''], (err) => {
-        if (err) return res.status(500).send("Insert error: " + err.message);
-        res.redirect(`/coordinator/events/${eventId}/budget`);
+      db.query(checkColumnSql, (colErr, colResult) => {
+        if (colErr || !colResult || colResult.length === 0) {
+          // Status column doesn't exist, insert without it
+          const insertSql = `INSERT INTO expenditure (EventID, Category, Amount, ExpenseDate, Description) 
+                           VALUES (?, ?, ?, ?, ?)`;
+          
+          db.query(insertSql, [eventId, category, amount, date, description || ''], (err) => {
+            if (err) return res.status(500).send("Insert error: " + err.message);
+            res.redirect(`/coordinator/events/${eventId}/budget`);
+          });
+        } else {
+          // Status column exists, insert with it
+          const insertSql = `INSERT INTO expenditure (EventID, Category, Amount, ExpenseDate, Description, Status) 
+                           VALUES (?, ?, ?, ?, ?, 'Pending')`;
+          
+          db.query(insertSql, [eventId, category, amount, date, description || ''], (err) => {
+            if (err) return res.status(500).send("Insert error: " + err.message);
+            res.redirect(`/coordinator/events/${eventId}/budget`);
+          });
+        }
       });
     });
   });

@@ -32,7 +32,42 @@ router.get("/dashboard", isAdmin, (req, res) => {
             return res.status(500).send("Database error");
         }
 
-        res.render("admin/dashboard", { events: results, user: req.session.user });
+        // Get pending expenditures count - first check if Status column exists
+        const checkColumnSql = `SELECT COLUMN_NAME 
+                               FROM INFORMATION_SCHEMA.COLUMNS 
+                               WHERE TABLE_NAME = 'expenditure' AND COLUMN_NAME = 'Status'`;
+        
+        db.query(checkColumnSql, (colErr, colResult) => {
+            if (colErr || !colResult || colResult.length === 0) {
+                // Status column doesn't exist, default to 0 pending expenditures
+                res.render("admin/dashboard", { 
+                    events: results, 
+                    pendingExpenditures: 0,
+                    user: req.session.user 
+                });
+            } else {
+                // Status column exists, count pending expenditures
+                const pendingExpensesSql = `SELECT COUNT(*) as pendingCount FROM expenditure WHERE Status = 'Pending' OR Status IS NULL`;
+                
+                db.query(pendingExpensesSql, (err3, pendingResults) => {
+                    if (err3) {
+                        console.error('Error fetching pending expenses:', err3);
+                        // Continue with dashboard anyway
+                        res.render("admin/dashboard", { 
+                            events: results, 
+                            pendingExpenditures: 0, // Default to 0 if query fails
+                            user: req.session.user 
+                        });
+                    } else {
+                        res.render("admin/dashboard", { 
+                            events: results, 
+                            pendingExpenditures: pendingResults[0]?.pendingCount || 0,
+                            user: req.session.user 
+                        });
+                    }
+                });
+            }
+        });
     });
 });
 
@@ -479,35 +514,129 @@ router.get("/events/:eventId/budget/:budgetId/delete", isAdmin, (req, res) => {
 
 // Expenditure approval page
 router.get("/expenditures", isAdmin, (req, res) => {
-    const sql = `
-        SELECT ex.*, e.EventName, e.EventDate
-        FROM expenditure ex
-        JOIN event e ON ex.EventID = e.EventID
-        ORDER BY ex.ExpenseDate DESC;
-    `;
-    db.query(sql, (err, expenditures) => {
-        if (err) return res.status(500).send("DB error");
+    // First, check if Status column exists
+    const checkColumnSql = `SELECT COLUMN_NAME 
+                           FROM INFORMATION_SCHEMA.COLUMNS 
+                           WHERE TABLE_NAME = 'expenditure' AND COLUMN_NAME = 'Status'`;
+    
+    db.query(checkColumnSql, (colErr, colResult) => {
+        let sql;
+        if (colResult && colResult.length > 0) {
+            // Status column exists
+            sql = `
+                SELECT ex.*, e.EventName, e.EventDate, 
+                       CASE 
+                           WHEN ex.Status IS NOT NULL THEN ex.Status 
+                           ELSE 'Pending' 
+                       END AS Status
+                FROM expenditure ex
+                JOIN event e ON ex.EventID = e.EventID
+                ORDER BY ex.ExpenseDate DESC;
+            `;
+        } else {
+            // Status column doesn't exist, use default
+            sql = `
+                SELECT ex.*, e.EventName, e.EventDate, 'Pending' AS Status
+                FROM expenditure ex
+                JOIN event e ON ex.EventID = e.EventID
+                ORDER BY ex.ExpenseDate DESC;
+            `;
+        }
         
-        // Get budget info for each expenditure
-        const expPromises = expenditures.map(exp => {
-            return new Promise((resolve) => {
-                db.query(
-                    `SELECT SUM(AllocatedAmount) AS totalBudget, 
-                            SUM(Amount) AS totalSpent 
-                     FROM budget b
-                     LEFT JOIN expenditure e ON e.EventID = b.EventID AND e.Category = b.Category
-                     WHERE b.EventID = ? AND b.Category = ?`,
-                    [exp.EventID, exp.Category],
-                    (err2, budgetRows) => {
-                        exp.budgetInfo = budgetRows[0] || { totalBudget: 0, totalSpent: 0 };
-                        resolve(exp);
-                    }
-                );
+        db.query(sql, (err, expenditures) => {
+            if (err) return res.status(500).send("DB error");
+            
+            // Get budget info for each expenditure
+            const expPromises = expenditures.map(exp => {
+                return new Promise((resolve) => {
+                    db.query(
+                        `SELECT SUM(AllocatedAmount) AS totalBudget, 
+                                SUM(Amount) AS totalSpent 
+                         FROM budget b
+                         LEFT JOIN expenditure e ON e.EventID = b.EventID AND e.Category = b.Category
+                         WHERE b.EventID = ? AND b.Category = ?`,
+                        [exp.EventID, exp.Category],
+                        (err2, budgetRows) => {
+                            exp.budgetInfo = budgetRows[0] || { totalBudget: 0, totalSpent: 0 };
+                            resolve(exp);
+                        }
+                    );
+                });
+            });
+            
+            Promise.all(expPromises).then(exps => {
+                res.render("admin/expenditures", { expenditures: exps, user: req.session.user });
             });
         });
+    });
+});
+
+// Approve expenditure
+router.post('/expenditures/:expenditureId/approve', isAdmin, (req, res) => {
+    const expenditureId = req.params.expenditureId;
+    const approvedBy = req.session.user.fullName || req.session.user.username;
+    
+    // Try to update with Status column first
+    const updateSql = `UPDATE expenditure SET Status = 'Approved' WHERE ExpenseID = ?`;
+    
+    db.query(updateSql, [expenditureId], (err, result) => {
+        if (err) {
+            // If Status column doesn't exist, inform admin that manual DB update is needed
+            console.error('Error approving expenditure:', err);
+            if (err.code === 'ER_BAD_FIELD_ERROR' && err.sqlMessage.includes('Status')) {
+                return res.status(500).send("Status column doesn't exist in expenditure table. Please add it manually: ALTER TABLE expenditure ADD COLUMN Status VARCHAR(20) DEFAULT 'Pending';");
+            } else {
+                return res.status(500).send("Approval failed");
+            }
+        }
         
-        Promise.all(expPromises).then(exps => {
-            res.render("admin/expenditures", { expenditures: exps, user: req.session.user });
+        if (result.affectedRows === 0) {
+            return res.status(404).send("Expenditure not found");
+        }
+        
+        // Try to update additional fields if they exist
+        const updateAdditionalSql = `UPDATE expenditure SET ApprovedBy = ?, ApprovalDate = CURDATE() WHERE ExpenseID = ?`;
+        db.query(updateAdditionalSql, [approvedBy, expenditureId], (err2) => {
+            // If additional fields don't exist, just ignore the error and redirect
+            if (err2 && !(err2.code === 'ER_BAD_FIELD_ERROR' && (err2.sqlMessage.includes('ApprovedBy') || err2.sqlMessage.includes('ApprovalDate')))) {
+                console.error('Error updating additional approval fields:', err2);
+            }
+            res.redirect('/admin/expenditures');
+        });
+    });
+});
+
+// Reject expenditure
+router.post('/expenditures/:expenditureId/reject', isAdmin, (req, res) => {
+    const expenditureId = req.params.expenditureId;
+    const rejectedBy = req.session.user.fullName || req.session.user.username;
+    
+    // Try to update with Status column first
+    const updateSql = `UPDATE expenditure SET Status = 'Rejected' WHERE ExpenseID = ?`;
+    
+    db.query(updateSql, [expenditureId], (err, result) => {
+        if (err) {
+            // If Status column doesn't exist, inform admin that manual DB update is needed
+            console.error('Error rejecting expenditure:', err);
+            if (err.code === 'ER_BAD_FIELD_ERROR' && err.sqlMessage.includes('Status')) {
+                return res.status(500).send("Status column doesn't exist in expenditure table. Please add it manually: ALTER TABLE expenditure ADD COLUMN Status VARCHAR(20) DEFAULT 'Pending';");
+            } else {
+                return res.status(500).send("Rejection failed");
+            }
+        }
+        
+        if (result.affectedRows === 0) {
+            return res.status(404).send("Expenditure not found");
+        }
+        
+        // Try to update additional fields if they exist
+        const updateAdditionalSql = `UPDATE expenditure SET ApprovedBy = ?, ApprovalDate = CURDATE() WHERE ExpenseID = ?`;
+        db.query(updateAdditionalSql, [rejectedBy, expenditureId], (err2) => {
+            // If additional fields don't exist, just ignore the error and redirect
+            if (err2 && !(err2.code === 'ER_BAD_FIELD_ERROR' && (err2.sqlMessage.includes('ApprovedBy') || err2.sqlMessage.includes('ApprovalDate')))) {
+                console.error('Error updating additional approval fields:', err2);
+            }
+            res.redirect('/admin/expenditures');
         });
     });
 });
